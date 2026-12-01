@@ -2,20 +2,28 @@ from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import pymysql
 import jwt
 import os
+
+# =====================================
+# CONFIGURACION
+# =====================================
 
 load_dotenv()
 
 app = FastAPI(title="API Estadística Aplicada")
 
 CLAVE = os.getenv("CLAVE_SECRETA")
+ALGORITMO = "HS256"
+
+seguridad = HTTPBearer()
 
 # =====================================
-# CONEXIÓN A LA BASE DE DATOS
+# CONEXION A MYSQL
 # =====================================
+
 def conectar():
     return pymysql.connect(
         host=os.getenv("DB_HOST"),
@@ -26,195 +34,179 @@ def conectar():
         cursorclass=pymysql.cursors.DictCursor
     )
 
+# =====================================
+# MODELO PARA LOGIN
+# =====================================
 
-# =====================================
-# CONFIGURAR SEGURIDAD
-# =====================================
-security = HTTPBearer()
-
-
-# =====================================
-# MODELO DE LOGIN
-# =====================================
 class Login(BaseModel):
     email: str
     psw: str
 
+# =====================================
+# LOGIN: GENERAR TOKEN
+# =====================================
 
-# =====================================
-# 1. INICIAR SESIÓN
-# =====================================
 @app.post("/login")
 def login(datos: Login):
+
     conexion = conectar()
+    cursor = conexion.cursor()
 
-    try:
-        with conexion.cursor() as cursor:
-            sql = """
-                SELECT id, email, Apellidos, Nombres
-                FROM usuario
-                WHERE email = %s
-                AND psw = SHA2(%s, 256)
-            """
+    sql = """
+        SELECT id, email, Apellidos, Nombres
+        FROM usuario
+        WHERE email = %s AND psw = SHA2(%s, 256)
+    """
 
-            cursor.execute(sql, (datos.email, datos.psw))
-            usuario = cursor.fetchone()
+    cursor.execute(sql, (datos.email, datos.psw))
+    usuario = cursor.fetchone()
 
-        if not usuario:
-            raise HTTPException(
-                status_code=401,
-                detail="Correo o contraseña incorrectos"
-            )
+    cursor.close()
+    conexion.close()
 
-        token = jwt.encode(
-            {
-                "id": usuario["id"],
-                "exp": datetime.utcnow() + timedelta(hours=2)
-            },
-            CLAVE,
-            algorithm="HS256"
-        )
-
-        return {
-            "access_token": token,
-            "token_type": "bearer"
-        }
-
-    finally:
-        conexion.close()
-
-
-# =====================================
-# 2. VERIFICAR TOKEN
-# =====================================
-def verificar_token(
-    credenciales: HTTPAuthorizationCredentials = Depends(security)
-):
-    try:
-        token = credenciales.credentials
-
-        datos = jwt.decode(
-            token,
-            CLAVE,
-            algorithms=["HS256"]
-        )
-
-        return datos["id"]
-
-    except jwt.ExpiredSignatureError:
+    if not usuario:
         raise HTTPException(
             status_code=401,
-            detail="Token expirado"
+            detail="Correo o contraseña incorrectos"
         )
+
+    token = jwt.encode(
+        {
+            "sub": usuario["email"],
+            "exp": datetime.now(timezone.utc) + timedelta(hours=2)
+        },
+        CLAVE,
+        algorithm=ALGORITMO
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer"
+    }
+
+# =====================================
+# VERIFICAR TOKEN
+# =====================================
+
+def verificar_token(
+    credenciales: HTTPAuthorizationCredentials = Depends(seguridad)
+):
+
+    try:
+        datos = jwt.decode(
+            credenciales.credentials,
+            CLAVE,
+            algorithms=[ALGORITMO]
+        )
+
+        return datos["sub"]
 
     except jwt.InvalidTokenError:
         raise HTTPException(
             status_code=401,
-            detail="Token inválido"
+            detail="Token inválido o vencido"
         )
 
-
 # =====================================
-# 3. CONSULTAR DATOS DEL USUARIO
+# ENDPOINT 1: CONSULTAR PROMEDIO
 # =====================================
-@app.get("/mi-usuario")
-def mi_usuario(id_usuario: int = Depends(verificar_token)):
-    conexion = conectar()
 
-    try:
-        with conexion.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT id, email, Apellidos, Nombres
-                FROM usuario
-                WHERE id = %s
-                """,
-                (id_usuario,)
-            )
-
-            usuario = cursor.fetchone()
-
-        if not usuario:
-            raise HTTPException(
-                status_code=404,
-                detail="Usuario no encontrado"
-            )
-
-        return usuario
-
-    finally:
-        conexion.close()
-
-
-# =====================================
-# 4. CONSULTAR PROMEDIO
-# =====================================
 @app.get("/mi-promedio")
-def mi_promedio(id_usuario: int = Depends(verificar_token)):
+def consultar_promedio(email: str = Depends(verificar_token)):
+
     conexion = conectar()
+    cursor = conexion.cursor()
 
-    try:
-        with conexion.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT ROUND((nota1 + nota2) / 2, 2) AS promedio
-                FROM resultados
-                WHERE usuario_id = %s
-                """,
-                (id_usuario,)
-            )
+    sql = """
+        SELECT
+            ROUND((r.nota1 + r.nota2) / 2, 2) AS promedio
+        FROM usuario u
+        INNER JOIN resultados r ON u.id = r.id
+        WHERE u.email = %s
+    """
 
-            resultado = cursor.fetchone()
+    cursor.execute(sql, (email,))
+    resultado = cursor.fetchone()
 
-        if not resultado:
-            raise HTTPException(
-                status_code=404,
-                detail="No se encontraron resultados"
-            )
+    cursor.close()
+    conexion.close()
 
-        return resultado
+    if not resultado:
+        raise HTTPException(404, "No existen resultados")
 
-    finally:
-        conexion.close()
-
+    return resultado
 
 # =====================================
-# 5. CONSULTAR NOTAS
+# ENDPOINT 2: CONSULTAR NOTAS
 # =====================================
+
 @app.get("/mis-notas")
-def mis_notas(id_usuario: int = Depends(verificar_token)):
+def consultar_notas(email: str = Depends(verificar_token)):
+
     conexion = conectar()
+    cursor = conexion.cursor()
 
-    try:
-        with conexion.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT U_I, U_II, nivel, obsv, percentil
-                FROM resultados
-                WHERE usuario_id = %s
-                """,
-                (id_usuario,)
-            )
+    sql = """
+        SELECT
+            r.nota1 AS U_I,
+            r.nota2 AS U_II,
+            r.nivel,
+            r.obsv,
+            r.percentil
+        FROM usuario u
+        INNER JOIN resultados r ON u.id = r.id
+        WHERE u.email = %s
+    """
 
-            resultado = cursor.fetchone()
+    cursor.execute(sql, (email,))
+    resultado = cursor.fetchone()
 
-        if not resultado:
-            raise HTTPException(
-                status_code=404,
-                detail="No se encontraron notas"
-            )
+    cursor.close()
+    conexion.close()
 
-        return resultado
+    if not resultado:
+        raise HTTPException(404, "No existen resultados")
 
-    finally:
-        conexion.close()
-
+    return resultado
 
 # =====================================
-# 6. ENDPOINT DESARROLLADO POR
+# ENDPOINT 3: DATOS DEL USUARIO
 # =====================================
+
+@app.get("/mi-usuario")
+def consultar_usuario(email: str = Depends(verificar_token)):
+
+    conexion = conectar()
+    cursor = conexion.cursor()
+
+    sql = """
+        SELECT
+            id,
+            email,
+            Apellidos,
+            Nombres
+        FROM usuario
+        WHERE email = %s
+    """
+
+    cursor.execute(sql, (email,))
+    usuario = cursor.fetchone()
+
+    cursor.close()
+    conexion.close()
+
+    if not usuario:
+        raise HTTPException(404, "Usuario no encontrado")
+
+    return usuario
+
+# =====================================
+# ENDPOINT 4: DESARROLLADO POR
+# =====================================
+
 @app.get("/desarrollado")
 def desarrollado():
+
     return {
-        "autor": "Desarrollado por Ronaldiño Augusto Quispe Soncco"
+        "autor": "Desarrollado por Ronaldiño Augusto"
     }
